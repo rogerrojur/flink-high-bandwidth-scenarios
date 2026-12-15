@@ -1,4 +1,4 @@
-# Flink 实时训练样本流的七类大带宽场景
+# Flink 实时训练样本流的八类大带宽场景
 
 在短视频推荐中，假设每秒有 50 万次请求，每次返回 20 个视频。每个请求有 38 KB 公共特征，每个视频另有 2 KB 特征。**同样的训练信息，按请求打包要传 39 GB/s，按视频复制公共特征要传 400 GB/s。** 后者持续 30 天，累计约 1.04 EB。
 
@@ -23,7 +23,7 @@ flowchart LR
 
 图中 Flink 负责生成样本。训练进程消费样本并更新模型，参数同步和梯度通信另计。实际架构可参考[字节跳动 Monolith 图 4](https://arxiv.org/pdf/2209.07663#page=4)。
 
-## 七类场景速查
+## 八类场景速查
 
 | 场景 | 造成压力的操作 | 示例结果 | 观察位置 |
 | --- | --- | ---: | --- |
@@ -34,8 +34,11 @@ flowchart LR
 | [05 · 一次请求展开为多条样本](docs/scenarios.md#expansion) | 对 20 个候选重复写入公共特征 | 39 → 400 GB/s | 展开前后 |
 | [06 · 多模型与多实验分发](docs/scenarios.md#fanout) | 10 个消费组各自完整读取 100 GB/s | 1 TB/s | 消息系统聚合读出口 |
 | [07 · 历史回放与追赶训练](docs/scenarios.md#replay) | 在 24 小时内读完 1 EB | 11.57 TB/s | 存储读出口 |
+| [08 · 用户级延迟拼接](docs/scenarios.md#user-join) | 一个热用户的定时器触发 5,000 次特征读取，每次 32 KB、20 ms | 160 MB，串行 100 秒 | 单次回调与特征服务读出口 |
 
-七行代表独立假设，不能直接求和。数字采用十进制单位，按持续速率计算，默认忽略压缩、副本和协议开销。
+各行假设独立，不能直接求和。数字采用十进制单位，默认忽略压缩、副本和协议开销。
+
+**排查样本 Joiner 的反压时**，第 02 类看等待反馈期间要保留多少数据，第 08 类看单个用户到期时要集中读取多少特征。可按[热用户对照实验](docs/benchmark.md#user-join)分别验证分块、异步读取、提前预取和灵衢共享缓存的效果。
 
 ## 如何判断是否达到 EB 级
 
@@ -51,16 +54,17 @@ flowchart LR
 
 ## 用自己的参数复算
 
-在仓库根目录运行 [Python 脚本](capacity.py)，只使用 Python 3.9+ 标准库。三个命令依次计算样本展开、窗口驻留和历史回放。
+在仓库根目录运行 [Python 脚本](capacity.py)，只使用 Python 3.9+ 标准库。以下命令依次计算样本展开、窗口驻留、历史回放和热用户的特征读取耗时。
 
 ```sh
 python capacity.py expansion --qps 500000 --items 20 --shared-kb 38 --item-kb 2
 python capacity.py join --gb-per-sec 100 --minutes 20
 python capacity.py replay --pb 1000 --hours 24
+python capacity.py joiner --rpcs 5000 --latency-ms 20 --concurrency 64 --prefetch-seconds 1
 ```
 
-运行 `python capacity.py` 可依次查看七个默认算例。脚本只计算容量，不连接 Kafka 或 Flink。
+运行 `python capacity.py` 可依次查看八个默认算例。脚本只做理论估算，不连接 Kafka、Flink 或特征服务。
 
-- [七类场景详解](docs/scenarios.md)给出每个公式、替换参数的方法及对应的优化代价。
+- [八类场景详解](docs/scenarios.md)给出每个公式、替换参数的方法及对应的优化代价。
 - [生产案例与原始资料](docs/cases.md)列出可追溯的论文与工程文章，标明每个数字的测量位置。
 - [压测和瓶颈定位](docs/benchmark.md)从小规模对照实验开始，检查数据正确性、反压、状态和故障恢复。

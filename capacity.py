@@ -1,10 +1,11 @@
-"""按十进制单位估算样本流量，直接运行可查看所有默认算例。"""
+"""估算样本流量和突发特征读取耗时，直接运行可查看所有默认算例。"""
 
 import argparse
 import math
 
 
 KB = 10**3
+MB = 10**6
 GB = 10**9
 TB = 10**12
 PB = 10**15
@@ -19,6 +20,13 @@ def positive(value):
     return number
 
 
+def nonnegative(value):
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        raise argparse.ArgumentTypeError("请输入有限的非负数")
+    return number
+
+
 def count(value):
     number = int(value)
     if number <= 0:
@@ -28,7 +36,7 @@ def count(value):
 
 def amount(size):
     for unit, scale in (("EB", EB), ("PB", PB), ("TB", TB), ("GB", GB),
-                        ("MB", 10**6), ("KB", KB)):
+                        ("MB", MB), ("KB", KB)):
         if size >= scale:
             return f"{size / scale:.8g} {unit}"
     return f"{size:.8g} B"
@@ -77,9 +85,26 @@ def replay(args):
           f"  |  平均需要 {amount(rate)}/s（{rate * 8 / GB:.8g} Gbit/s）")
 
 
+def joiner(args):
+    size = args.rpcs * args.response_kb * KB
+    latency = args.latency_ms / 1000
+    rounds = (args.rpcs + args.concurrency - 1) // args.concurrency
+    qps_time = args.rpcs / args.qps
+    read_time = size / (args.read_mb_per_sec * MB)
+    # 三项约束可以重叠，取最大值估算取数下限。
+    serial = max(args.rpcs * latency, qps_time, read_time)
+    parallel = max(rounds * latency, qps_time, read_time)
+    remaining = max(0, parallel - args.prefetch_seconds)
+    print(f"单用户单次触发  {args.rpcs} 次 RPC  |  响应合计 {amount(size)}")
+    print(f"耗时下限  并发 {args.concurrency} 分 {rounds} 轮 {rounds * latency:.8g} s"
+          f"  |  服务配额 {qps_time:.8g} s  |  响应带宽 {read_time:.8g} s")
+    print(f"理想取数耗时  串行 {serial:.8g} s  |  并发 {parallel:.8g} s"
+          f"  |  提前 {args.prefetch_seconds:g} s 预取，到期后剩余 {remaining:.8g} s")
+
+
 def main():
     parser = argparse.ArgumentParser(
-        description="估算十进制逻辑载荷。省略子命令时展示全部默认算例。"
+        description="估算十进制逻辑载荷和突发特征读取耗时。省略子命令时展示全部默认算例。"
     )
     commands = parser.add_subparsers(dest="scenario")
     scenarios = []
@@ -115,6 +140,14 @@ def main():
     scenario(replay, "历史回放",
              ("--pb", positive, 1000, "实际读取的 PB 数"),
              ("--hours", positive, 24, "要求完成的小时数"))
+    scenario(joiner, "用户级延迟拼接，估算一次触发的特征读取耗时下限",
+             ("--rpcs", count, 5000, "去重、合批后需发出的 RPC 数"),
+             ("--response-kb", positive, 32, "每次 RPC 返回的 KB 数"),
+             ("--latency-ms", positive, 20, "单次 RPC 固定延迟，单位 ms"),
+             ("--concurrency", count, 64, "该批跨实例合计可用的在途 RPC 数"),
+             ("--qps", positive, 5000, "特征服务可供该批使用的每秒请求数"),
+             ("--read-mb-per-sec", positive, 200, "该批可用的响应带宽，单位 MB/s"),
+             ("--prefetch-seconds", nonnegative, 1, "可提前取数的秒数，0 表示不预取"))
 
     args = parser.parse_args()
     if args.scenario:

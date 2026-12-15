@@ -1,4 +1,4 @@
-# 七类场景的计算与取舍
+# 八类场景的计算与取舍
 
 [返回首页](../README.md) · [核对生产案例](cases.md) · [设计对照实验](benchmark.md)
 
@@ -53,6 +53,8 @@ python capacity.py snapshot --qps 1000000 --kb 250
 | 24 小时 | 8.64 PB |
 
 双侧缓存、定时器、索引和水位线延迟会增加实际占用。分阶段关联、只存必要字段、在业务允许的最后一次匹配后释放大字段，可以降低驻留量。把大特征移到外部 KV 时还要测回查请求数、读带宽和版本一致性。**逻辑驻留量、进程内存、磁盘空间和单次检查点上传量要分别测量。**
+
+若状态容量足够，仍有少数用户在窗口关闭时拖慢整条流，可进一步检查[单个定时器触发的特征读取](#user-join)。
 
 参考 [快手广告点击归因](https://developer.aliyun.com/article/711210)、[京东分阶段窗口与延迟反馈](https://juejin.cn/post/7515247837363470347)和 [Monolith 在线拼接](https://arxiv.org/pdf/2209.07663#page=4)。
 
@@ -164,3 +166,58 @@ python capacity.py fanout --gb-per-sec 100 --groups 10
 ```sh
 python capacity.py replay --pb 1000 --hours 24
 ```
+
+<a id="user-join"></a>
+
+## 08　用户级延迟拼接与突发特征读取
+
+在用户级训练（User Level Training）中，样本 Joiner 将曝光和反馈流用 `union` 合并，经 `keyBy(userId)` 保存用户状态，等定时器到期再确定标签。一个活跃用户的**一次** `onTimer()` 就可能要生成 5,000 条样本。它们共享部分画像和历史序列，每条样本的物品特征和构建过程可以独立处理。
+
+如果回调逐条同步调用特征服务，每次 20 ms，单是等响应就要 100 秒。[Flink 会串行调用同一实例的定时器和记录处理函数](https://nightlies.apache.org/flink/flink-docs-stable/docs/dev/datastream/operators/process_function/#timers)。同一子任务上的其他用户也要等，缓冲区填满后反压会传到 Source。调高 Joiner 并行度可以分散不同用户，但[同一用户仍归一个实例处理](https://flink.apache.org/features/2017/07/04/flink-rescalable-state.html)。
+
+### 一次触发要读多少数据
+
+假设用户公共特征已按版本复用，仍有 5,000 次独立 RPC，每次返回 32 KB。该批跨实例合计允许 64 个在途请求，可用服务配额为 5,000 QPS，响应带宽为 200 MB/s。
+
+| 计算项 | 算式 | 结果 |
+| --- | --- | ---: |
+| 单批响应载荷 | 5,000 × 32 KB | 160 MB |
+| 串行等待 | 5,000 × 20 ms | 100 秒 |
+| 并发分轮耗时 | 向上取整(5,000 / 64) × 20 ms | 1.58 秒 |
+| 服务配额所需时间 | 5,000 / 5,000 QPS | 1 秒 |
+| 传输所需时间 | 160 MB / (200 MB/s) | 0.8 秒 |
+
+三项约束可以重叠，取并发分轮、服务配额和传输时间的最大值，得到理想取数下限 **1.58 秒**。同样的 160 MB，串行期间平均只读 1.6 MB/s，压缩到 1.58 秒就要约 101 MB/s。若能提前 1 秒开始查全部特征，到期后还需约 0.58 秒。预取改变读取时机，单批字节数保持不变。
+
+```sh
+python capacity.py joiner --rpcs 5000 --response-kb 32 --latency-ms 20 --concurrency 64 --qps 5000 --read-mb-per-sec 200 --prefetch-seconds 1
+python capacity.py joiner --qps 500 --prefetch-seconds 0
+```
+
+第二组只有 500 QPS，读完至少要 10 秒。替换参数时，按去重、缓存和合批后实际发出的 RPC 数与每次返回大小计算。模型假设请求独立、延迟固定、服务与带宽配额平稳且无额外突发额度，未计入排队、长尾、重试、状态读取、Shuffle 和构建耗时。
+
+**分块和合批要分开计数。** 每块 64 条样本，共 79 块。块内逐条查，仍要 5,000 次 RPC。若特征服务支持每块一次批查，则只需 79 次 RPC，但返回的物品特征合计仍有 160 MB。此时要重新测量批查延迟、平均响应大小和服务配额。
+
+### 保留用户状态，分散样本构建
+
+```mermaid
+flowchart LR
+    U["曝光与反馈 union"] --> K["keyBy(userId)"]
+    K --> T["定时器确定标签和样本集合"]
+    T --> C["分块发出样本 ID 与版本引用"]
+    C -->|rebalance| A["异步批查与构建 · 实例 1"]
+    C -->|rebalance| B["异步批查与构建 · 实例 N"]
+    P["曝光时已知的特征键"] -->|提前读取| V["按快照版本缓存"]
+    V --> A
+    V --> B
+```
+
+1. **分块输出。** 状态按窗口和块组织，到期只发出独立的轻量任务。把整个用户装进一条大记录再做 [`rebalance()`](https://nightlies.apache.org/flink/flink-docs-stable/api/java/org/apache/flink/streaming/api/datastream/DataStream.html) 仍只会交给一个实例。若训练端要求完整序列，携带用户 ID、窗口 ID、块号、总块数和样本顺序，在构建后重组。
+2. **限制并发。** 下游用 [Flink Async I/O](https://nightlies.apache.org/flink/flink-docs-stable/docs/dev/datastream/operators/asyncio/) 异步批查，结果就绪后再构建样本。`capacity` 限制每个实例的在途输入记录数。每块可能发出多个 RPC，还要单独限制单用户并发和服务总 QPS，给普通用户留出余量。队列满时仍会反压。
+3. **在等反馈时预取。** 只预取已知且可回溯的特征，以实体、特征组和曝光时的快照版本合并请求。到期只补查缺失项。恢复时异步请求可能重发，要能取回[曝光时可见的特征](https://docs.feast.dev/getting-started/concepts/point-in-time-joins)，避免后续点击进入历史序列。
+
+### 灵衢可以加速哪一段
+
+若 Flink 和特征服务都在[鲲鹏灵衢超节点](https://www.hikunpeng.com/cn/compute/superpod)内，可以先保持请求数和载荷不变，对比 TCP 与 [UMS](https://docs.openeuler.org/zh/docs/24.03_LTS_SP3/unifiedbus/unifiedbus/usock/ums/UMS%20User%20Guide.ch.html)。另一组实验将版本化特征放入域内共享缓存，用 [URMA](https://docs.openeuler.org/zh/docs/24.03_LTS_SP3/unifiedbus/unifiedbus/urma/URMA%20User%20Guide.ch.html) 提前读取下一批数据，同时构建当前批样本。未命中仍需回源，域外特征服务的排队时间要单独测量。
+
+[Arm PRFM](https://developer.arm.com/documentation/ddi0602/2026-03/Base-Instructions/PRFM--literal---Prefetch-memory--literal--?lang=en) 针对内存地址发出预取提示，无法根据业务 ID 发起 RPC。只有在特征可按地址访问、访存等待占比高时，才值得测试指令预取。详见[热用户对照实验](benchmark.md#user-join)。
